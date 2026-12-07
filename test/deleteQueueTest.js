@@ -78,7 +78,13 @@ describe('deleteQueue', function () {
       return jobCountResult.rows[0].job_count
     }
 
-    const preJobCount = await getJobCount('job')
+    // maintenance inserts its own jobs on its own schedule, so the before/after comparison counts only this queue
+    const getQueueJobCount = async () => {
+      const jobCountResult = await db.executeSql(`SELECT count(*)::int as job_count FROM ${this.test.bossConfig.schema}.job WHERE name = $1`, [queue])
+      return jobCountResult.rows[0].job_count
+    }
+
+    const preJobCount = await getQueueJobCount()
     const preArchiveCount = await getJobCount('archive')
 
     assert(preJobCount > 0)
@@ -88,7 +94,7 @@ describe('deleteQueue', function () {
 
     await delay(3000)
 
-    const preClearCount = await getJobCount('job')
+    const preClearCount = await getQueueJobCount()
     const preClearArchiveCount = await getJobCount('archive')
 
     assert(preClearCount === (preJobCount - 1))
