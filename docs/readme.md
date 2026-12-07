@@ -13,6 +13,7 @@
   - [`monitor-states`](#monitor-states)
   - [`wip`](#wip)
   - [`stopped`](#stopped)
+  - [`failed`](#failed)
 - [Static functions](#static-functions)
   - [`string getConstructionPlans(schema)`](#string-getconstructionplansschema)
   - [`string getMigrationPlans(schema, version)`](#string-getmigrationplansschema-version)
@@ -58,6 +59,7 @@
   - [`notifyWorker(id)`](#notifyworkerid)
   - [`getQueueSize(name [, options])`](#getqueuesizename--options)
   - [`getJobById(id, options)`](#getjobbyidid-options)
+  - [`getJobAttempt(job)`](#getjobattemptjob)
   - [`deleteQueue(name)`](#deletequeuename)
   - [`deleteAllQueues()`](#deleteallqueues)
   - [`clearStorage()`](#clearstorage)
@@ -243,6 +245,36 @@ A worker's `count` is the number of jobs it holds: jobs it has fetched that pg-b
 ## `stopped`
 
 Emitted after `stop()` once all workers have completed their work and maintenance has been shut down.
+
+## `failed`
+
+Emitted once for each job attempt that pg-boss itself fails or expires:
+
+- `error`: a `work()` handler threw or rejected. A batch handler's failure emits one event per job.
+- `timeout`: a `work()` handler ran past the job's `expireInSeconds`. pg-boss fails the attempt without waiting for the handler, which may still be running.
+- `stopped`: `stop({ failActive: true })` failed a job a worker still held.
+- `expired`: maintenance expired an active job, for example one fetched by an instance that died.
+
+The worker events come from the instance whose worker held the job. `expired` comes from the instance that ran maintenance, which can be any instance. Failures recorded by direct API calls (`fail()`, `cancel()`) emit nothing, and neither does an attempt whose result was already recorded elsewhere, such as a handler that finishes after its job expired.
+
+```js
+{
+  id: 'c6c8e5b5-0b9e-4e5f-9d4c-7c1a3c9e3a52',
+  name: 'my-queue',
+  data: { userId: 1 },
+  state: 'failed',            // or 'retry' or 'expired', as the failing write left the job
+  retryCount: 0,
+  retryLimit: 0,
+  startedOn: '2026-12-07T18:00:23.742123Z',
+  completedOn: 2026-12-07T18:00:24.751Z,
+  reason: 'error',            // 'error', 'timeout', 'stopped' or 'expired'
+  error: Error                // what the handler threw, pg-boss's timeout or stop error; absent for 'expired'
+}
+```
+
+- `state` says whether pg-boss will retry the job: `retry` means it will, `failed` or `expired` means it won't. Read it rather than comparing the counts: `retryCount` counts retries started so far, so it hasn't gone up yet when a failure schedules a retry, and a singleton queue job can end `failed` with retries left when its retry would collide.
+- `startedOn` identifies the attempt. It is UTC to the microsecond, as stored, so it matches the job row's `startedOn` exactly. [`getJobAttempt()`](#getjobattemptjob) gives a handler the same value.
+- A listener that throws doesn't stop the job being failed or the other events. The throw is emitted as an [`error`](#error).
 
 # Static functions
 
@@ -1108,6 +1140,10 @@ As an example, the following options object include active jobs along with creat
 ## `getJobById(id, options)`
 
 Retrieves a job with all metadata by id in either the primary or archive storage.
+
+## `getJobAttempt(job)`
+
+Given a job object a `work()` handler received, returns `{ id, startedOn }` for the attempt the handler is running, in the same form as the [`failed`](#failed) event. Retries of a job share its id, so `startedOn` is what tells their attempts apart. Returns `null` for a job object that no worker of this instance fetched.
 
 ## `deleteQueue(name)`
 

@@ -247,6 +247,24 @@ declare namespace PgBoss {
     lastErrorOn: Date
   }
 
+  interface FailedJobAttempt<T = object> {
+    id: string,
+    name: string,
+    data: T,
+    state: 'retry' | 'failed' | 'expired',
+    retryCount: number,
+    retryLimit: number,
+    startedOn: string,
+    completedOn: Date | null,
+    reason: 'error' | 'timeout' | 'stopped' | 'expired',
+    error?: unknown
+  }
+
+  interface JobAttempt {
+    id: string,
+    startedOn: string
+  }
+
   interface StopOptions {
     destroy?: boolean,
     graceful?: boolean,
@@ -290,6 +308,9 @@ declare class PgBoss extends EventEmitter {
 
   on(event: "stopped", handler: () => void): this;
   off(event: "stopped", handler: () => void): this;
+
+  on(event: "failed", handler: (attempt: PgBoss.FailedJobAttempt) => void): this;
+  off(event: "failed", handler: (attempt: PgBoss.FailedJobAttempt) => void): this;
 
   start(): Promise<PgBoss>;
   stop(options?: PgBoss.StopOptions): Promise<void>;
@@ -369,6 +390,8 @@ declare class PgBoss extends EventEmitter {
 
   getQueueSize(name: string, options?: object): Promise<number>;
   getJobById(id: string, options?: PgBoss.ConnectionOptions): Promise<PgBoss.JobWithMetadata | null>;
+
+  getJobAttempt(job: PgBoss.Job<unknown>): PgBoss.JobAttempt | null;
 
   deleteQueue(name: string): Promise<void>;
   deleteAllQueues(): Promise<void>;

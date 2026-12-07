@@ -2,6 +2,7 @@ const EventEmitter = require('events')
 const plans = require('./plans')
 const { states } = require('./plans')
 const { COMPLETION_JOB_PREFIX } = plans
+const { failureReasons, mapFailedAttempt } = require('./failedAttempt')
 
 const queues = {
   MAINTENANCE: '__pgboss__maintenance',
@@ -11,7 +12,8 @@ const queues = {
 const events = {
   error: 'error',
   monitorStates: 'monitor-states',
-  maintenance: 'maintenance'
+  maintenance: 'maintenance',
+  failed: 'failed'
 }
 
 class Boss extends EventEmitter {
@@ -249,15 +251,35 @@ class Boss extends EventEmitter {
   }
 
   async expire () {
+    let results
+
     try {
-      await this.executeSql(this.expireCommand)
+      results = await this.executeSql(this.expireCommand)
     } catch (err) {
       // a same-key job queued after this statement's snapshot collides once; a fresh snapshot sees it
       if (err.code !== '23505' || err.constraint !== 'job_singleton_queue') {
         throw err
       }
 
-      await this.executeSql(this.expireCommand)
+      results = await this.executeSql(this.expireCommand)
+    }
+
+    this.emitExpiredAttempts(results)
+  }
+
+  // The locked command runs several statements; only the expire statement returns retry_count
+  emitExpiredAttempts (results) {
+    const expireResult = (Array.isArray(results) ? results : [results])
+      .find(result => result && result.fields && result.fields.some(field => field.name === 'retry_count'))
+
+    for (const row of expireResult ? expireResult.rows : []) {
+      try {
+        this.emit(events.failed, mapFailedAttempt(row, failureReasons.expired))
+      } catch (err) {
+        try {
+          this.emit(events.error, err)
+        } catch {}
+      }
     }
   }
 

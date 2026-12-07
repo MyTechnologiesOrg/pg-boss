@@ -14,6 +14,7 @@ const { QUEUES: TIMEKEEPER_QUEUES } = require('./timekeeper')
 const INTERNAL_QUEUES = Object.values(BOSS_QUEUES).concat(Object.values(TIMEKEEPER_QUEUES)).reduce((acc, i) => ({ ...acc, [i]: i }), {})
 
 const plans = require('./plans')
+const { failureReasons, mapFailedAttempt } = require('./failedAttempt')
 const { COMPLETION_JOB_PREFIX, SINGLETON_QUEUE_KEY, ATTEMPT_STARTED_ON } = plans
 
 // A fetch option only workers can pass, so fetch() results keep their shape for everyone else
@@ -24,8 +25,12 @@ const WIP_DEBOUNCE_OPTIONS = { leading: true, trailing: true, maxWait: WIP_EVENT
 
 const events = {
   error: 'error',
-  wip: 'wip'
+  wip: 'wip',
+  failed: 'failed'
 }
+
+// Lets a worker tell its own handler timeout from an error the handler threw
+const handlerTimeoutErrors = new WeakSet()
 
 const MAX_ERROR_CAUSE_DEPTH = 3
 
@@ -48,7 +53,9 @@ const pickErrorFields = (error, depth = 0) => {
 
 const resolveWithinSeconds = async (promise, seconds) => {
   const timeout = Math.max(1, seconds) * 1000
-  const reject = delay.reject(timeout, { value: new Error(`handler execution exceeded ${timeout}ms`) })
+  const timeoutError = new Error(`handler execution exceeded ${timeout}ms`)
+  handlerTimeoutErrors.add(timeoutError)
+  const reject = delay.reject(timeout, { value: timeoutError })
 
   let result
 
@@ -62,6 +69,11 @@ const resolveWithinSeconds = async (promise, seconds) => {
 
   return result
 }
+
+const getFailureReason = (error) => handlerTimeoutErrors.has(error) ? failureReasons.timeout : failureReasons.error
+
+// startedOn arrives as UTC in ATTEMPT_STARTED_ON_FORMAT; events and getJobAttempt() give it as ISO 8601
+const toIsoStartedOn = (startedOn) => startedOn ? `${startedOn.replace(' ', 'T')}Z` : null
 
 class Manager extends EventEmitter {
   constructor (db, config) {
@@ -116,7 +128,8 @@ class Manager extends EventEmitter {
       this.deleteAllQueues,
       this.clearStorage,
       this.getQueueSize,
-      this.getJobById
+      this.getJobById,
+      this.getJobAttempt
     ]
 
     this.emitWipThrottled = debounce(() => this.emit(events.wip, this.getWipData()), WIP_EVENT_INTERVAL, WIP_DEBOUNCE_OPTIONS)
@@ -267,7 +280,7 @@ class Manager extends EventEmitter {
           }
         } catch (err) {
           if (worker.settle(fetched)) {
-            await this.failAttempts(fetched, err)
+            await this.failAttempts(fetched, err, getFailureReason(err))
           }
         } finally {
           worker.removeJobs(fetched)
@@ -292,7 +305,7 @@ class Manager extends EventEmitter {
               }
             } catch (err) {
               if (worker.settle([job])) {
-                await this.failAttempts([job], err)
+                await this.failAttempts([job], err, getFailureReason(err))
               }
             }
           } finally {
@@ -630,8 +643,11 @@ class Manager extends EventEmitter {
     await this.settleAttempts(this.completeActiveAttemptsCommand, jobs, data)
   }
 
-  async failAttempts (jobs, data) {
-    await this.settleAttempts(this.failActiveAttemptsCommand, jobs, data)
+  async failAttempts (jobs, data, reason = failureReasons.error) {
+    const result = await this.settleAttempts(this.failActiveAttemptsCommand, jobs, data)
+
+    // Only the attempts this write failed: one already settled elsewhere is not reported again
+    this.emitFailedAttempts(result ? result.rows : [], reason, data)
   }
 
   async settleAttempts (command, jobs, data) {
@@ -639,7 +655,30 @@ class Manager extends EventEmitter {
     const ids = attempts.map(attempt => attempt.id)
     const startedOns = attempts.map(attempt => attempt.startedOn)
 
-    await this.db.executeSql(command, [ids, this.mapCompletionDataArg(data), startedOns])
+    return await this.db.executeSql(command, [ids, this.mapCompletionDataArg(data), startedOns])
+  }
+
+  // A listener that throws must not stop the remaining events or the worker that failed the jobs
+  emitFailedAttempts (rows, reason, error) {
+    for (const row of rows) {
+      try {
+        this.emit(events.failed, mapFailedAttempt(row, reason, error))
+      } catch (err) {
+        try {
+          this.emit(events.error, err)
+        } catch {}
+      }
+    }
+  }
+
+  getJobAttempt (job) {
+    const attempt = this.attempts.get(job)
+
+    if (!attempt) {
+      return null
+    }
+
+    return { id: attempt.id, startedOn: toIsoStartedOn(attempt.startedOn) }
   }
 
   // Fails the jobs held by this instance's workers, except those whose result is already being
@@ -672,7 +711,7 @@ class Manager extends EventEmitter {
     const error = new Error('pg-boss stopped before the job finished')
 
     try {
-      await this.failAttempts(jobs, error)
+      await this.failAttempts(jobs, error, failureReasons.stopped)
       return
     } catch (err) {
       if (jobs.length === 1) {
@@ -685,7 +724,7 @@ class Manager extends EventEmitter {
 
     for (const job of jobs) {
       try {
-        await this.failAttempts([job], error)
+        await this.failAttempts([job], error, failureReasons.stopped)
       } catch (err) {
         firstError = firstError || err
       }

@@ -17,6 +17,10 @@ const SINGLETON_QUEUE_KEY_ESCAPED = SINGLETON_QUEUE_KEY.replace(/[\\%_]/g, '\\$&
 const ATTEMPT_STARTED_ON = 'attempt_started_on'
 // startedOn as UTC text with microseconds: a JS Date would round it to milliseconds and never match again
 const ATTEMPT_STARTED_ON_FORMAT = 'YYYY-MM-DD HH24:MI:SS.US'
+// The same instant as ISO 8601 UTC, so job failure events can be parsed or compared as timestamps
+const FAILED_ATTEMPT_COLUMNS = `id, name, data, state, retryCount AS retry_count, retryLimit AS retry_limit,
+      to_char(startedOn AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS started_on,
+      completedOn AS completed_on`
 
 const MIGRATE_RACE_MESSAGE = 'division by zero'
 const CREATE_RACE_MESSAGE = 'already exists'
@@ -504,7 +508,7 @@ function failJobs (schema) {
 }
 
 function failActiveAttempts (schema) {
-  return failJobsWhere(schema, activeAttemptsWhere(), activeAttemptsWhere('j.'))
+  return failJobsWhere(schema, activeAttemptsWhere(), activeAttemptsWhere('j.'), true)
 }
 
 // Matches only the attempt a worker fetched, while it is still active. A job that has since expired
@@ -519,7 +523,7 @@ function activeAttemptsWhere (alias = '') {
 }
 
 // recheck is repeated on the UPDATE so a row changed while it waited for the row lock is skipped
-function failJobsWhere (schema, where, recheck) {
+function failJobsWhere (schema, where, recheck, returnFailedAttempts = false) {
   return `
     WITH ${retryCandidates(schema, where)}, results AS (
       UPDATE ${schema}.job j
@@ -547,7 +551,7 @@ function failJobsWhere (schema, where, recheck) {
         AND NOT name LIKE '${COMPLETION_JOB_PREFIX}%'
         AND on_complete
     )
-    SELECT COUNT(*) FROM results
+    ${returnFailedAttempts ? `SELECT ${FAILED_ATTEMPT_COLUMNS} FROM results` : 'SELECT COUNT(*) FROM results'}
   `
 }
 
@@ -570,16 +574,18 @@ function expire (schema) {
         AND j.state = '${states.active}'
         AND (j.startedOn + j.expireIn) < now()
       RETURNING j.*
+    ), completion_jobs AS (
+      INSERT INTO ${schema}.job (name, data, keepUntil)
+      SELECT
+        '${COMPLETION_JOB_PREFIX}' || name,
+        ${buildJsonCompletionObject()},
+        ${keepUntilInheritance}
+      FROM results
+      WHERE state = '${states.expired}'
+        AND NOT name LIKE '${COMPLETION_JOB_PREFIX}%'
+        AND on_complete
     )
-    INSERT INTO ${schema}.job (name, data, keepUntil)
-    SELECT
-      '${COMPLETION_JOB_PREFIX}' || name,
-      ${buildJsonCompletionObject()},
-      ${keepUntilInheritance}
-    FROM results
-    WHERE state = '${states.expired}'
-      AND NOT name LIKE '${COMPLETION_JOB_PREFIX}%'
-      AND on_complete
+    SELECT ${FAILED_ATTEMPT_COLUMNS} FROM results
   `
 }
 
