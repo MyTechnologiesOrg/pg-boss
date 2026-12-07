@@ -13,6 +13,7 @@
   - [`monitor-states`](#monitor-states)
   - [`wip`](#wip)
   - [`stopped`](#stopped)
+  - [`failed`](#failed)
 - [Static functions](#static-functions)
   - [`string getConstructionPlans(schema)`](#string-getconstructionplansschema)
   - [`string getMigrationPlans(schema, version)`](#string-getmigrationplansschema-version)
@@ -244,6 +245,41 @@ A worker's `count` is the number of jobs it holds: jobs it has fetched that pg-b
 
 Emitted after `stop()` once all workers have completed their work and maintenance has been shut down.
 
+## `failed`
+
+Emitted once for each job attempt that pg-boss itself fails or expires, after the database write that recorded it. Jobs failed by calling [`fail()`](#failid--data-options) are not included, since the caller already knows about them. The `reason` property says how the attempt ended:
+
+| `reason` | Cause | Emitted by |
+| --- | --- | --- |
+| `error` | A `work()` or `onComplete()` handler threw or rejected, or its result could not be recorded | the instance running the worker |
+| `timeout` | A handler was still running when its job's expiration (`expireIn`) passed, counted from when the handler started. A batch handler times out at the longest expiration in its batch. A later throw or result from that handler is ignored | the instance running the worker |
+| `stopped` | `stop()` with `failActive` failed a job its workers still held | the stopping instance |
+| `expired` | Maintenance found an attempt still `active` past its expiration, counted from when the job became `active`: for example because the process running it died, or the job was taken with `fetch()` and never completed. A slow handler whose worker timer hasn't fired yet, such as a team job that waited for a free slot, can also be reported this way | the instance that ran maintenance |
+
+Each attempt has exactly one database write that moves it out of `active`, and only that write produces an event, so an attempt is emitted once across all instances even when a worker's timer, `stop()` and maintenance race for it. A job emits one event per failed attempt: retries keep the job's `id`, so tell attempts apart with `id` and `startedOn`. (`retryCount` also differs between retries, but not if a job is resumed.) Listen on every instance that runs workers or maintenance. The event is emitted in memory after the write commits, so an attempt is never emitted twice but can be missed if the process exits in between.
+
+`willRetry` is `true` when the job went to the `retry` state and will run again, and `false` when the failure is terminal. Use it rather than comparing `retryCount` with `retryLimit`: a singleton queue job whose retry would collide with a queued job ends `failed` (or `expired`) with retries left (see `useSingletonQueue`).
+
+```js
+{
+  id: 'a3e3a8b6-59e4-4b2f-8c0b-8bd04ab0fc5e',
+  name: 'send-welcome-email',
+  data: { userId: 42 },
+  reason: 'timeout',        // 'error' | 'timeout' | 'stopped' | 'expired'
+  state: 'retry',           // the job's state after the write: 'retry', 'failed' or 'expired'
+  willRetry: true,
+  retryCount: 0,            // retries before this attempt, so 0 for the first attempt
+  retryLimit: 2,
+  startedOn: Date,          // when this attempt started
+  retryAfter: Date,         // when the retry can start, or null when willRetry is false
+  error: Error              // what the handler threw, or pg-boss's own error for timeout and stopped; null for expired
+}
+```
+
+`error` is the value the handler threw, as it was thrown, or the `Error` that pg-boss recorded in the job's `output` for a timeout or a stop. A batch handler's error is reported for every job in the batch. Maintenance writes no `output` for an expired attempt, so `error` is `null` and the job's `output` is left as it was, possibly from an earlier attempt.
+
+Listeners run synchronously while the worker or maintenance waits. An error a listener throws is emitted as an `error` event and doesn't undo the failure, but a listener should catch its own errors, including the rejections of any promise it starts. The event includes pg-boss's internal queues and the completion jobs of `onComplete()`. With a custom `db` (see [`new(options)`](#newoptions)), `expired` events need its `executeSql` to return an array of results, one per statement, for multi-statement text, as `pg` does.
+
 # Static functions
 
 The following static functions are not required during normal operations, but are intended to assist in schema creation or migration if run-time privileges do not allow schema changes.
@@ -465,7 +501,7 @@ Calling `stop()` while a stop is in progress doesn't start a second one. The cal
 
   * `failActive`, bool
 
-    Default: `false`. If `true`, jobs this instance's workers still hold when `stop()` stops waiting for them (once `timeout` passes, or straight away when `graceful` is `false`) are failed before the connection pool is closed. They then retry according to their retry options instead of staying `active` until they expire. This covers the jobs of every `work()` and `onComplete()` worker on this instance, pg-boss's own maintenance and cron workers included, and the jobs a fetch still in progress returns. It doesn't cover jobs taken with `fetch()`.
+    Default: `false`. If `true`, jobs this instance's workers still hold when `stop()` stops waiting for them (once `timeout` passes, or straight away when `graceful` is `false`) are failed before the connection pool is closed. They then retry according to their retry options instead of staying `active` until they expire, and each one is emitted as a [`failed`](#failed) event with the reason `stopped`. This covers the jobs of every `work()` and `onComplete()` worker on this instance, pg-boss's own maintenance and cron workers included, and the jobs a fetch still in progress returns. It doesn't cover jobs taken with `fetch()`.
 
     Only the attempt this instance fetched is failed: if a job has since expired and been fetched again by another worker, that newer attempt is left alone. A job whose handler has already finished keeps the result its worker is recording, and `stop()` waits for that write before closing the pool. Handlers that are still running are not interrupted, and their results are not recorded. Team jobs still waiting for a free slot (see `teamConcurrency`) are failed too, and their handlers never start. Waiting for a fetch still in progress, failing the jobs and waiting for the results being recorded all come after the wait that `timeout` limits, and none of them has a timeout of its own, so a slow database can make `stop()` take longer than `timeout`.
 
@@ -526,6 +562,8 @@ Available in constructor as a default, or overridden in send.
 * Default: 15 minutes
 
   > When a higher unit is is specified, lower unit configuration settings are ignored.
+
+  A worker fails a job whose handler is still running at its expiration, and maintenance expires any other job still `active` past it. Both are emitted as [`failed`](#failed) events.
 
 **Retention options**
 

@@ -1,6 +1,6 @@
 const EventEmitter = require('events')
 const plans = require('./plans')
-const { states } = require('./plans')
+const { states, failureReasons } = require('./plans')
 const { COMPLETION_JOB_PREFIX } = plans
 
 const queues = {
@@ -249,16 +249,22 @@ class Boss extends EventEmitter {
   }
 
   async expire () {
+    let results
+
     try {
-      await this.executeSql(this.expireCommand)
+      results = await this.executeSql(this.expireCommand)
     } catch (err) {
       // a same-key job queued after this statement's snapshot collides once; a fresh snapshot sees it
       if (err.code !== '23505' || err.constraint !== 'job_singleton_queue') {
         throw err
       }
 
-      await this.executeSql(this.expireCommand)
+      results = await this.executeSql(this.expireCommand)
     }
+
+    const result = plans.lockedQueryResult(results)
+
+    this.manager.emitFailedAttempts(result ? result.rows : [], failureReasons.expired)
   }
 
   async archive () {

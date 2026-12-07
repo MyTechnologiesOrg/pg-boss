@@ -247,6 +247,22 @@ declare namespace PgBoss {
     lastErrorOn: Date
   }
 
+  type FailureReason = 'error' | 'timeout' | 'stopped' | 'expired'
+
+  interface FailedAttempt<T = object> {
+    id: string,
+    name: string,
+    data: T,
+    reason: FailureReason,
+    state: 'retry' | 'failed' | 'expired',
+    willRetry: boolean,
+    retryCount: number,
+    retryLimit: number,
+    startedOn: Date,
+    retryAfter: Date | null,
+    error: unknown
+  }
+
   interface StopOptions {
     destroy?: boolean,
     graceful?: boolean,
@@ -290,6 +306,9 @@ declare class PgBoss extends EventEmitter {
 
   on(event: "stopped", handler: () => void): this;
   off(event: "stopped", handler: () => void): this;
+
+  on(event: "failed", handler: (attempt: PgBoss.FailedAttempt) => void): this;
+  off(event: "failed", handler: (attempt: PgBoss.FailedAttempt) => void): this;
 
   start(): Promise<PgBoss>;
   stop(options?: PgBoss.StopOptions): Promise<void>;

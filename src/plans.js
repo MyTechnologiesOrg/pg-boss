@@ -10,6 +10,14 @@ const states = {
   failed: 'failed'
 }
 
+// Why pg-boss failed a job attempt, as the failed event reports it
+const failureReasons = {
+  error: 'error',
+  timeout: 'timeout',
+  stopped: 'stopped',
+  expired: 'expired'
+}
+
 const DEFAULT_SCHEMA = 'pgboss'
 const COMPLETION_JOB_PREFIX = `__state__${states.completed}__`
 const SINGLETON_QUEUE_KEY = '__pgboss__singleton_queue'
@@ -56,16 +64,23 @@ module.exports = {
   getCronTime,
   setCronTime,
   locked,
+  lockedQueryResult,
   assertMigration,
   getArchivedJobById,
   getJobById,
   states: { ...states },
+  failureReasons: { ...failureReasons },
   COMPLETION_JOB_PREFIX,
   SINGLETON_QUEUE_KEY,
   ATTEMPT_STARTED_ON,
   MIGRATE_RACE_MESSAGE,
   CREATE_RACE_MESSAGE,
   DEFAULT_SCHEMA
+}
+
+// The result of the query passed to locked(), from the results of all its statements
+function lockedQueryResult (results) {
+  return Array.isArray(results) ? results[results.length - 2] : null
 }
 
 function locked (schema, query) {
@@ -504,7 +519,7 @@ function failJobs (schema) {
 }
 
 function failActiveAttempts (schema) {
-  return failJobsWhere(schema, activeAttemptsWhere(), activeAttemptsWhere('j.'))
+  return failJobsWhere(schema, activeAttemptsWhere(), activeAttemptsWhere('j.'), failedAttemptColumns)
 }
 
 // Matches only the attempt a worker fetched, while it is still active. A job that has since expired
@@ -518,8 +533,15 @@ function activeAttemptsWhere (alias = '') {
         )`
 }
 
+// The failed attempts' rows, which the failed event is built from
+const failedAttemptColumns = `id, name, data, state,
+      retryCount AS "retryCount",
+      retryLimit AS "retryLimit",
+      startedOn AS "startedOn",
+      startAfter AS "startAfter"`
+
 // recheck is repeated on the UPDATE so a row changed while it waited for the row lock is skipped
-function failJobsWhere (schema, where, recheck) {
+function failJobsWhere (schema, where, recheck, columns = null) {
   return `
     WITH ${retryCandidates(schema, where)}, results AS (
       UPDATE ${schema}.job j
@@ -547,7 +569,7 @@ function failJobsWhere (schema, where, recheck) {
         AND NOT name LIKE '${COMPLETION_JOB_PREFIX}%'
         AND on_complete
     )
-    SELECT COUNT(*) FROM results
+    SELECT ${columns || 'COUNT(*)'} FROM results
   `
 }
 
@@ -570,16 +592,18 @@ function expire (schema) {
         AND j.state = '${states.active}'
         AND (j.startedOn + j.expireIn) < now()
       RETURNING j.*
+    ), completion_jobs AS (
+      INSERT INTO ${schema}.job (name, data, keepUntil)
+      SELECT
+        '${COMPLETION_JOB_PREFIX}' || name,
+        ${buildJsonCompletionObject()},
+        ${keepUntilInheritance}
+      FROM results
+      WHERE state = '${states.expired}'
+        AND NOT name LIKE '${COMPLETION_JOB_PREFIX}%'
+        AND on_complete
     )
-    INSERT INTO ${schema}.job (name, data, keepUntil)
-    SELECT
-      '${COMPLETION_JOB_PREFIX}' || name,
-      ${buildJsonCompletionObject()},
-      ${keepUntilInheritance}
-    FROM results
-    WHERE state = '${states.expired}'
-      AND NOT name LIKE '${COMPLETION_JOB_PREFIX}%'
-      AND on_complete
+    SELECT ${failedAttemptColumns} FROM results
   `
 }
 
